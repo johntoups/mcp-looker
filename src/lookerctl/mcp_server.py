@@ -10,10 +10,13 @@ IMPORTANT CONVENTIONS FOR AI AGENTS:
 - Field references use format: "view_name.field_name" (e.g., "users.count")
 """
 
+import functools
+import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from lookerctl.commands.analyze import (
     analyze_all_usage,
@@ -68,7 +71,30 @@ from lookerctl.core.config import verify_env_vars
 from lookerctl.core.session_storage import get_preferred_workspace
 
 # Initialize MCP server
-mcp = FastMCP("Looker")
+mcp = MCPServer("Looker")
+
+# SDK v2 runs these tools in worker threads, so calls can overlap. They share the saved workspace,
+# the branch checked out in Looker, and the cache, so run them one at a time, as SDK v1 did.
+_tool_lock = threading.Lock()
+
+
+def _tool(name: Optional[str] = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Register a function as an MCP tool that never runs at the same time as another tool."""
+
+    def register(func: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(func)
+        def run_alone(*args: Any, **kwargs: Any) -> Any:
+            with _tool_lock:
+                try:
+                    return func(*args, **kwargs)
+                except Exception as e:
+                    # SDK v2 hides the reason for any other exception from the caller.
+                    raise ToolError(str(e)) from e
+
+        mcp.tool(name)(run_alone)
+        return func
+
+    return register
 
 
 # ============================================================================
@@ -104,7 +130,7 @@ def _serialize_result(result: Any) -> Any:
 # ============================================================================
 
 
-@mcp.tool()
+@_tool()
 def export_project(
     project_id: str,
     output_dir: str = "./looker_export",
@@ -140,7 +166,7 @@ def export_project(
     return _serialize_result(stats)
 
 
-@mcp.tool()
+@_tool()
 def export_all_projects(output_dir: str = "./looker_export") -> dict[str, Any]:
     """
     Export LookML files from all Looker projects.
@@ -170,7 +196,7 @@ def export_all_projects(output_dir: str = "./looker_export") -> dict[str, Any]:
     return _serialize_result(stats)
 
 
-@mcp.tool()
+@_tool()
 def sync_project(
     project_id: str,
     git_branch: Optional[str] = None,
@@ -206,7 +232,7 @@ def sync_project(
     return result
 
 
-@mcp.tool()
+@_tool()
 def validate_local(
     project_id: str,
     local_dir: str,
@@ -247,7 +273,7 @@ def validate_local(
     return _serialize_result(result)
 
 
-@mcp.tool()
+@_tool()
 def export_dashboards(
     output_dir: str = "./looker_export/dashboards",
     limit: Optional[int] = None,
@@ -281,7 +307,7 @@ def export_dashboards(
     return _serialize_result(stats)
 
 
-@mcp.tool()
+@_tool()
 def export_looks(
     output_dir: str = "./looker_export/looks",
     limit: Optional[int] = None,
@@ -314,7 +340,7 @@ def export_looks(
     return _serialize_result(stats)
 
 
-@mcp.tool()
+@_tool()
 def export_content(output_dir: str = "./looker_export") -> dict[str, Any]:
     """
     Export all Looker content: dashboards and looks.
@@ -352,7 +378,7 @@ def export_content(output_dir: str = "./looker_export") -> dict[str, Any]:
 # ============================================================================
 
 
-@mcp.tool()
+@_tool()
 def analyze_usage() -> dict[str, Any]:
     """
     Analyze explore and field usage across all dashboards and looks.
@@ -387,7 +413,7 @@ def analyze_usage() -> dict[str, Any]:
     return _serialize_result(analysis)
 
 
-@mcp.tool()
+@_tool()
 def find_unused_content() -> dict[str, Any]:
     """
     Find explores that are not used in any dashboards or looks.
@@ -423,7 +449,7 @@ def find_unused_content() -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@_tool()
 def analyze_explore_usage(
     explore_name: str,
     model: Optional[str] = None,
@@ -498,7 +524,7 @@ def analyze_explore_usage(
         }
 
 
-@mcp.tool()
+@_tool()
 def analyze_dashboards(dashboard_ids: list[str]) -> dict[str, Any]:
     """
     Analyze explore and field usage for specific dashboard(s).
@@ -529,7 +555,7 @@ def analyze_dashboards(dashboard_ids: list[str]) -> dict[str, Any]:
     return _serialize_result(result)
 
 
-@mcp.tool()
+@_tool()
 def find_dashboards_with_explore(explore_key: str) -> dict[str, Any]:
     """
     Find all dashboards that use a specific explore (metadata only, fast).
@@ -563,7 +589,7 @@ def find_dashboards_with_explore(explore_key: str) -> dict[str, Any]:
     return _serialize_result(result)
 
 
-@mcp.tool()
+@_tool()
 def trace_field(field_name: str) -> dict[str, Any]:
     """
     Trace usage of a specific field across all dashboards and looks.
@@ -602,7 +628,7 @@ def trace_field(field_name: str) -> dict[str, Any]:
     return _serialize_result(result)
 
 
-@mcp.tool()
+@_tool()
 def get_explore_schema(model: str, explore: str) -> dict[str, Any]:
     """
     Get the complete schema for an explore including all available fields.
@@ -652,7 +678,7 @@ def get_explore_schema(model: str, explore: str) -> dict[str, Any]:
     return _serialize_result(explore_data)
 
 
-@mcp.tool()
+@_tool()
 def list_explores() -> dict[str, Any]:
     """
     List all available model.explore combinations in the Looker instance.
@@ -697,7 +723,7 @@ def list_explores() -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@_tool()
 def list_folders() -> dict[str, Any]:
     """
     List all folders in the Looker instance.
@@ -740,7 +766,7 @@ def list_folders() -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@_tool()
 def get_folder_inventory_mcp(folder_name: str) -> dict[str, Any]:
     """
     Get inventory of content for folders matching a specific name.
@@ -776,7 +802,7 @@ def get_folder_inventory_mcp(folder_name: str) -> dict[str, Any]:
     return _serialize_result(result)
 
 
-@mcp.tool()
+@_tool()
 def get_folder_dependencies_mcp(folder_name: str) -> dict[str, Any]:
     """
     Analyze dependencies for folders matching a specific name.
@@ -816,7 +842,7 @@ def get_folder_dependencies_mcp(folder_name: str) -> dict[str, Any]:
     return _serialize_result(result)
 
 
-@mcp.tool()
+@_tool()
 def get_folder_performance_mcp(
     folder_name: str,
     slow_threshold_seconds: float = 5.0,
@@ -874,7 +900,7 @@ def get_folder_performance_mcp(
 # ============================================================================
 
 
-@mcp.tool()
+@_tool()
 def get_session_info() -> dict[str, Any]:
     """
     Get current session information and workspace preference.
@@ -906,7 +932,7 @@ def get_session_info() -> dict[str, Any]:
         }
 
 
-@mcp.tool()
+@_tool()
 def get_workspace() -> dict[str, str]:
     """
     Get the current Looker workspace (dev or production).
@@ -930,7 +956,7 @@ def get_workspace() -> dict[str, str]:
     return {"workspace_id": workspace_id}
 
 
-@mcp.tool()
+@_tool()
 def set_workspace(workspace_id: str) -> dict[str, Any]:
     """
     Switch to a different Looker workspace.
@@ -972,7 +998,7 @@ def set_workspace(workspace_id: str) -> dict[str, Any]:
     return result
 
 
-@mcp.tool()
+@_tool()
 def get_git_status(project_id: str) -> dict[str, Any]:
     """
     Get git status for a Looker project.
@@ -1005,7 +1031,7 @@ def get_git_status(project_id: str) -> dict[str, Any]:
     return _serialize_result(status)
 
 
-@mcp.tool()
+@_tool()
 def checkout_branch(project_id: str, branch: str) -> dict[str, Any]:
     """
     Checkout a git branch in a Looker project.
@@ -1037,7 +1063,7 @@ def checkout_branch(project_id: str, branch: str) -> dict[str, Any]:
     return result
 
 
-@mcp.tool("sync_with_local_git")
+@_tool("sync_with_local_git")
 def sync_with_local_git_(project_id: str) -> dict[str, Any]:
     """
     Sync Looker project branch with local git repository branch.
@@ -1075,7 +1101,7 @@ def sync_with_local_git_(project_id: str) -> dict[str, Any]:
     return result
 
 
-@mcp.tool()
+@_tool()
 def create_branch(
     project_id: str,
     branch_name: str,
@@ -1115,7 +1141,7 @@ def create_branch(
     return result
 
 
-@mcp.tool()
+@_tool()
 def reset_project_to_remote(project_id: str) -> dict[str, Any]:
     """
     Hard reset Looker project to match git remote.
@@ -1160,7 +1186,7 @@ def reset_project_to_remote(project_id: str) -> dict[str, Any]:
 # ============================================================================
 
 
-@mcp.tool()
+@_tool()
 def list_projects() -> dict[str, Any]:
     """
     List all Looker projects.
@@ -1206,7 +1232,7 @@ def list_projects() -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@_tool()
 def validate_project(project_id: str) -> dict[str, Any]:
     """
     Validate a LookML project in Looker.
@@ -1265,7 +1291,7 @@ def validate_project(project_id: str) -> dict[str, Any]:
 # ============================================================================
 
 
-@mcp.tool()
+@_tool()
 def run_query(
     model: str,
     explore: str,
@@ -1339,7 +1365,7 @@ def run_query(
     return _serialize_result(result)
 
 
-@mcp.tool()
+@_tool()
 def get_query_sql(
     model: str,
     explore: str,
@@ -1408,7 +1434,7 @@ def get_query_sql(
     return _serialize_result(result)
 
 
-@mcp.tool()
+@_tool()
 def create_query_baseline(
     model: str,
     explore: str,
@@ -1476,7 +1502,7 @@ def create_query_baseline(
     return _serialize_result(baseline)
 
 
-@mcp.tool()
+@_tool()
 def compare_query_baseline(
     model: str,
     explore: str,
@@ -1537,7 +1563,7 @@ def compare_query_baseline(
     return _serialize_result(comparison)
 
 
-@mcp.tool()
+@_tool()
 def create_test(
     test_name: str,
     model: str,
@@ -1635,7 +1661,7 @@ def create_test(
     }
 
 
-@mcp.tool()
+@_tool()
 def run_test(
     test_name: Optional[str] = None,
     test_dir: str = "./golden_tests",
@@ -1698,7 +1724,7 @@ def run_test(
 # ============================================================================
 
 
-@mcp.tool()
+@_tool()
 def analyze_dependencies(
     project_dir: str,
     include_fields: bool = False,
@@ -1740,7 +1766,7 @@ def analyze_dependencies(
     return _serialize_result(stats)
 
 
-@mcp.tool("get_dependency_tree")
+@_tool("get_dependency_tree")
 def get_dependency_tree_(
     project_dir: str,
     node_name: str,
@@ -1791,7 +1817,7 @@ def get_dependency_tree_(
     return _serialize_result(tree)
 
 
-@mcp.tool()
+@_tool()
 def find_orphaned_views(project_dir: str) -> dict[str, Any]:
     """
     Find views that are not used by any explores in the project.
@@ -1832,7 +1858,7 @@ def find_orphaned_views(project_dir: str) -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@_tool()
 def find_circular_deps(project_dir: str) -> dict[str, Any]:
     """
     Find circular dependencies in a LookML project.
@@ -1869,7 +1895,7 @@ def find_circular_deps(project_dir: str) -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@_tool()
 def analyze_change_impact(
     project_dir: str,
     node_name: str,
@@ -1926,7 +1952,7 @@ def analyze_change_impact(
 # ============================================================================
 
 
-@mcp.tool()
+@_tool()
 def get_cache_stats() -> dict[str, Any]:
     """
     Get API cache statistics.
@@ -1958,7 +1984,7 @@ def get_cache_stats() -> dict[str, Any]:
         return _serialize_result(stats)
 
 
-@mcp.tool()
+@_tool()
 def clear_cache(endpoint: Optional[str] = None) -> dict[str, Any]:
     """
     Clear cache entries.
@@ -1994,7 +2020,7 @@ def clear_cache(endpoint: Optional[str] = None) -> dict[str, Any]:
         }
 
 
-@mcp.tool()
+@_tool()
 def clear_cache_by_id(
     dashboard_id: Optional[str] = None,
     query_id: Optional[str] = None,
@@ -2056,7 +2082,7 @@ def clear_cache_by_id(
         }
 
 
-@mcp.tool()
+@_tool()
 def cleanup_expired_cache() -> dict[str, Any]:
     """
     Remove expired cache entries.
